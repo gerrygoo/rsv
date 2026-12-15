@@ -11,6 +11,16 @@ export interface VideoInfo {
   fullRange: boolean | null
   fpsNum: number // from VUI timing, 0 if absent
   fpsDen: number
+  /** H.264 long GOP: what the slice headers need for picture order count. null if intra-only. */
+  poc: AvcPocParams | null
+}
+
+export interface AvcPocParams {
+  log2MaxFrameNum: number
+  pocType: number
+  log2MaxPocLsb: number
+  frameMbsOnly: boolean
+  separateColourPlane: boolean
 }
 
 class Bits {
@@ -93,9 +103,10 @@ export function parseAvcSps(nal: Uint8Array): VideoInfo {
   r.ue()
   let chroma = 1
   let bitDepth = 8
+  let separateColourPlane = false
   if ([100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135].includes(profileIdc)) {
     chroma = r.ue()
-    if (chroma === 3) r.skip(1)
+    if (chroma === 3) separateColourPlane = r.u(1) === 1
     bitDepth = r.ue() + 8
     r.ue()
     r.skip(1)
@@ -113,9 +124,10 @@ export function parseAvcSps(nal: Uint8Array): VideoInfo {
       }
     }
   }
-  r.ue() // log2_max_frame_num
+  const log2MaxFrameNum = r.ue() + 4
   const pocType = r.ue()
-  if (pocType === 0) r.ue()
+  let log2MaxPocLsb = 0
+  if (pocType === 0) log2MaxPocLsb = r.ue() + 4
   else if (pocType === 1) {
     r.skip(1)
     r.se()
@@ -141,6 +153,8 @@ export function parseAvcSps(nal: Uint8Array): VideoInfo {
   let vui = { fullRange: null as boolean | null, num: 0, den: 0 }
   if (r.u(1)) vui = readVuiTiming(r, true)
   const g = vui.num && vui.den ? gcd(vui.num, vui.den) : 1
+  // the Intra profiles (constraint_set3 on High 10/4:2:2/4:4:4, and CAVLC 4:4:4) never reorder
+  const intraOnly = profileIdc === 44 || ([110, 122, 244].includes(profileIdc) && (constraints & 0x10) !== 0)
   return {
     codec: 'avc',
     codecString: `avc1.${hex2(profileIdc)}${hex2(constraints)}${hex2(level)}`,
@@ -152,7 +166,36 @@ export function parseAvcSps(nal: Uint8Array): VideoInfo {
     fullRange: vui.fullRange,
     fpsNum: vui.num / g,
     fpsDen: vui.den / g,
+    poc: intraOnly
+      ? null
+      : { log2MaxFrameNum, pocType, log2MaxPocLsb, frameMbsOnly: frameMbsOnly === 1, separateColourPlane },
   }
+}
+
+export interface AvcSlice {
+  idr: boolean
+  intra: boolean // I slice: a random access point (open GOP)
+  ref: boolean // nal_ref_idc != 0
+  pocLsb: number
+}
+
+/** Header of the first slice in an Annex B access unit, up to pic_order_cnt_lsb. */
+export function parseAvcSlice(au: Uint8Array, p: AvcPocParams): AvcSlice | null {
+  for (let i = 0; i + 3 < au.length; i++) {
+    if (au[i] !== 0 || au[i + 1] !== 0 || au[i + 2] !== 1) continue
+    const type = au[i + 3] & 0x1f
+    if (type !== 1 && type !== 5) continue
+    const r = new Bits(unescape(au.subarray(i + 4, i + 4 + 64)))
+    r.ue() // first_mb_in_slice
+    const sliceType = r.ue() % 5
+    r.ue() // pic_parameter_set_id
+    if (p.separateColourPlane) r.skip(2)
+    r.skip(p.log2MaxFrameNum)
+    if (!p.frameMbsOnly && r.u(1)) r.skip(1) // field_pic_flag, bottom_field_flag
+    if (type === 5) r.ue() // idr_pic_id
+    return { idr: type === 5, intra: sliceType === 2, ref: ((au[i + 3] >> 5) & 3) !== 0, pocLsb: p.pocType === 0 ? r.u(p.log2MaxPocLsb) : 0 }
+  }
+  return null
 }
 
 export function parseHevcSps(nal: Uint8Array): VideoInfo {
@@ -212,6 +255,7 @@ export function parseHevcSps(nal: Uint8Array): VideoInfo {
     fullRange: null,
     fpsNum: 0,
     fpsDen: 1,
+    poc: null,
   }
 }
 

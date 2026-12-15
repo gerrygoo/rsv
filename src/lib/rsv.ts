@@ -25,7 +25,7 @@ import {
   type AudioCodec,
   type StreamTargetChunk,
 } from 'mediabunny'
-import { parseAvcSps, parseHevcSps, type VideoInfo } from './sps.ts'
+import { parseAvcSlice, parseAvcSps, parseHevcSps, type AvcSlice, type VideoInfo } from './sps.ts'
 
 /** Random-access byte source: a browser File/Blob, or an fs handle in Node. */
 export interface ByteSource {
@@ -49,6 +49,8 @@ interface Package {
   picLen: number
   audio: number[] // value offset per channel, in channel order
   audioLen: number
+  pts: number // display position in frames; packages are stored in coded order
+  key: boolean
 }
 
 export interface ScanResult {
@@ -141,8 +143,14 @@ export async function scan(src: ByteSource, progress?: Progress, signal?: AbortS
   let fpsDen = 1
   let dropped = 0
   let resyncs = 0
-  let cur: { pic?: [number, number]; audio: Map<number, [number, number]> } | null = null
-  let firstPic: Uint8Array | null = null
+  let cur: { pic?: [number, number]; slice?: AvcSlice | null; audio: Map<number, [number, number]> } | null = null
+  let video: VideoInfo | null = null
+  // Long GOP is stored in coded order (I P B B ...): picture order count gives display order
+  const pocs: number[] = []
+  const idrs: number[] = []
+  let pocOk = true
+  let prevPocMsb = 0
+  let prevPocLsb = 0
 
   const flush = () => {
     if (cur?.pic) {
@@ -151,7 +159,21 @@ export async function scan(src: ByteSource, progress?: Progress, signal?: AbortS
       } else {
         const audio = channelKeys.map((_, i) => cur!.audio.get(i)![0])
         const audioLen = channelKeys.length ? cur.audio.get(0)![1] : 0
-        packages.push({ pic: cur.pic[0], picLen: cur.pic[1], audio, audioLen })
+        if (cur.slice && video?.poc) {
+          // H.264 8.2.1.1
+          const s = cur.slice
+          const max = 2 ** video.poc.log2MaxPocLsb
+          if (s.idr) {
+            prevPocMsb = prevPocLsb = 0
+            idrs.push(packages.length)
+          }
+          let msb = prevPocMsb
+          if (s.pocLsb < prevPocLsb && prevPocLsb - s.pocLsb >= max / 2) msb += max
+          else if (s.pocLsb > prevPocLsb && s.pocLsb - prevPocLsb > max / 2) msb -= max
+          pocs.push(msb + s.pocLsb)
+          if (s.ref) [prevPocMsb, prevPocLsb] = [msb, s.pocLsb]
+        } else pocOk = false
+        packages.push({ pic: cur.pic[0], picLen: cur.pic[1], audio, audioLen, pts: packages.length, key: cur.slice?.intra ?? true })
       }
     }
     cur = null
@@ -195,8 +217,15 @@ export async function scan(src: ByteSource, progress?: Progress, signal?: AbortS
           if (base) [fpsNum, fpsDen] = rb & 1 ? [base * 1000, 1001] : [base, 1]
         }
       } else if (item === 0x15 || item === 0x05) {
-        if (cur) cur.pic = [vstart, L]
-        if (!firstPic) firstPic = await src.read(vstart, L)
+        if (!video) video = probeVideo(await src.read(vstart, L))
+        if (cur) {
+          cur.pic = [vstart, L]
+          if (video.poc?.pocType === 0) {
+            // the slice header follows AUD/SPS/PPS/SEI: usually in the first few KB
+            cur.slice = parseAvcSlice(await win.get(vstart, Math.min(L, 4096)), video.poc)
+            if (!cur.slice && L > 4096) cur.slice = parseAvcSlice(await src.read(vstart, Math.min(L, 1 << 20)), video.poc)
+          }
+        }
       } else if (item === 0x16 || item === 0x06) {
         const k = (h[13] << 16) | (h[14] << 8) | h[15]
         let ci = channelKeys.indexOf(k)
@@ -222,8 +251,16 @@ export async function scan(src: ByteSource, progress?: Progress, signal?: AbortS
   }
   flush()
 
-  if (!packages.length || !firstPic) throw new RsvError('No video frames found. Is this an MXF-style Sony RSV?')
-  const video = probeVideo(firstPic)
+  if (!packages.length || !video) throw new RsvError('No video frames found. Is this an MXF-style Sony RSV?')
+  if (video.poc?.pocType === 0 && pocOk) {
+    // sort each IDR period by picture order count
+    const starts = idrs[0] === 0 ? idrs : [0, ...idrs]
+    for (let k = 0; k < starts.length; k++) {
+      const end = starts[k + 1] ?? packages.length
+      const idx = Array.from({ length: end - starts[k] }, (_, i) => starts[k] + i).sort((a, b) => pocs[a] - pocs[b])
+      idx.forEach((f, rank) => (packages[f].pts = starts[k] + rank))
+    }
+  }
   if (!fpsNum) {
     if (!video.fpsNum) throw new RsvError('Could not determine the frame rate.')
     ;[fpsNum, fpsDen] = [video.fpsNum, video.fpsDen]
@@ -328,9 +365,9 @@ export async function mux(src: ByteSource, s: ScanResult, writable: WritableStre
     const end = p.audio.length ? Math.max(...p.audio) + p.audioLen : p.pic + p.picLen
     const blob = await src.read(p.pic, end - p.pic)
     const pic = blob.subarray(0, p.picLen)
-    const ts = (f * s.fpsDen) / s.fpsNum
+    const ts = (p.pts * s.fpsDen) / s.fpsNum
     await vsrc.add(
-      new EncodedPacket(pic, 'key', ts, dur),
+      new EncodedPacket(pic, p.key || f === 0 ? 'key' : 'delta', ts, dur),
       f === 0
         ? {
             decoderConfig: {
